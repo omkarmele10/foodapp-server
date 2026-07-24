@@ -33,6 +33,12 @@ app.use('/carts', cartRoutes);
 app.use('/users', userRoutes);
 app.use('/payments', paymentRoutes);
 
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "OK",
+    message: "Backend is running",
+  });
+});
 // stripe payment routes
 const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
 
