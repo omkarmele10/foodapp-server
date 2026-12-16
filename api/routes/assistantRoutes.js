@@ -181,7 +181,6 @@ router.post("/chat", verifyToken, async (req, res) => {
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
         tools,
-        thinkingConfig: { thinkingLevel: "low" },
       },
     });
     const dishes = new Map();
