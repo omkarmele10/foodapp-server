@@ -176,7 +176,7 @@ router.post("/chat", verifyToken, async (req, res) => {
     const contents = [...history, { role: "user", parts: [{ text: message }] }];
     requestStage = "call Gemini";
     let response = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+      model: process.env.GEMINI_MODEL,
       contents,
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
