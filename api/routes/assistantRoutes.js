@@ -6,6 +6,11 @@ const Payment = require("../model/Payment");
 const verifyToken = require("../middlewares/verifyToken");
 
 const router = express.Router();
+
+// Initialize once at startup to reuse connections
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const MODEL_NAME = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+
 const SYSTEM_INSTRUCTION = `You are the official food ordering and customer support assistant for this restaurant/food delivery website.
 
 ### STRICT SCOPE & FALLBACK RULE
@@ -23,10 +28,11 @@ If the user asks ANY unrelated or unnecessary question (e.g., general knowledge,
 - Always call \`checkOrderStatus\` for any order tracking or past order query.
 - If \`exactMatchFound\` is false, politely mention that the requested dish is unavailable right now and suggest the returned alternatives from \`dishes\`.
 - Answer policy questions strictly using these facts:
-  * **Cancellation:** Orders can be canceled within 2 minutes of placing, or before the status changes to "Preparing".
-  * **Refunds:** Perishable food items cannot be returned. Full refunds are issued for missing, spoiled, or wrong items reported within 2 hours of delivery with a photo.
-  * **Delivery:** Free delivery on orders above ₹299; ₹30 flat fee otherwise.
-  * **Support:** Contact support@foodapp.com for urgent refund claims.`;
+  - **Cancellation:** Orders can be canceled within 2 minutes of placing, or before the status changes to "Preparing".
+  - **Refunds:** Perishable food items cannot be returned. Full refunds are issued for missing, spoiled, or wrong items reported within 2 hours of delivery with a photo.
+  - **Delivery:** Free delivery on orders above ₹299; ₹30 flat fee otherwise.
+  - **Support:** Contact support@foodapp.com for urgent refund claims.`;
+
 const tools = [
   {
     functionDeclarations: [
@@ -55,6 +61,7 @@ const tools = [
 ];
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const toDish = (item) => ({
   _id: item._id,
   name: item.name,
@@ -66,8 +73,9 @@ const toDish = (item) => ({
 
 async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
   const filters = {};
-  if (Number.isFinite(maxPrice) && maxPrice > 0)
+  if (Number.isFinite(maxPrice) && maxPrice > 0) {
     filters.price = { $lte: maxPrice };
+  }
   const terms = String(query).trim().split(/\s+/).filter(Boolean).slice(0, 8);
   const keyword = terms.length
     ? {
@@ -76,7 +84,9 @@ async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
         })),
       }
     : {};
+
   const exact = await Menu.find({ ...filters, ...keyword })
+    .select("_id name recipe category image price")
     .sort({ createdAt: -1 })
     .limit(6)
     .lean();
@@ -85,19 +95,23 @@ async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
   if (fallbackCategory) {
     const categoryPattern = new RegExp(
       escapeRegex(String(fallbackCategory).trim()),
-      "i",
+      "i"
     );
     const categoryItems = await Menu.find({
       ...filters,
       category: categoryPattern,
     })
+      .select("_id name recipe category image price")
       .sort({ createdAt: -1 })
       .limit(6)
       .lean();
-    if (categoryItems.length)
+    if (categoryItems.length) {
       return { exactMatchFound: false, dishes: categoryItems.map(toDish) };
+    }
   }
+
   const alternatives = await Menu.find(filters)
+    .select("_id name recipe category image price")
     .sort({ createdAt: -1 })
     .limit(6)
     .lean();
@@ -109,24 +123,32 @@ router.post("/chat", verifyToken, async (req, res) => {
   try {
     const message =
       typeof req.body.message === "string" ? req.body.message.trim() : "";
-    if (!message || message.length > 1000)
+    if (!message || message.length > 1000) {
       return res
         .status(400)
         .json({ message: "Enter a message under 1000 characters." });
+    }
 
-    // Order status is already structured data, so return it directly instead
-    // of waiting for a model to recognize the request and restate the result.
-    if (/\b(order|orders)\b/i.test(message) && /\b(status|track|tracking|where|delivery|delivered|arrived)\b/i.test(message)) {
+    // Fast path for direct order status questions
+    if (
+      /\b(order|orders)\b/i.test(message) &&
+      /\b(status|track|tracking|where|delivery|delivered|arrived)\b/i.test(
+        message
+      )
+    ) {
       requestStage = "load order status";
       if (!req.decoded?.email) {
-        return res.status(401).json({ message: "Please sign in again to check your orders." });
+        return res
+          .status(401)
+          .json({ message: "Please sign in again to check your orders." });
       }
       if (mongoose.connection.readyState !== 1) {
         console.error("Order status unavailable: MongoDB is not connected", {
           readyState: mongoose.connection.readyState,
         });
         return res.status(503).json({
-          message: "Your orders are temporarily unreachable because the database is reconnecting. Please try again shortly.",
+          message:
+            "Your orders are temporarily unreachable because the database is reconnecting. Please try again shortly.",
         });
       }
       const orders = await Payment.find({ email: req.decoded.email })
@@ -136,7 +158,10 @@ router.post("/chat", verifyToken, async (req, res) => {
         .lean();
 
       if (!orders.length) {
-        return res.json({ reply: "I couldn’t find any orders on your account yet.", dishes: [] });
+        return res.json({
+          reply: "I couldn’t find any orders on your account yet.",
+          dishes: [],
+        });
       }
 
       const orderLines = orders.map((order, index) => {
@@ -147,105 +172,117 @@ router.post("/chat", verifyToken, async (req, res) => {
               timeZone: "Asia/Kolkata",
             })
           : "date unavailable";
-        const items = Array.isArray(order.itemName) && order.itemName.length
-          ? order.itemName.join(", ")
-          : "items unavailable";
+        const items =
+          Array.isArray(order.itemName) && order.itemName.length
+            ? order.itemName.join(", ")
+            : "items unavailable";
         return `${index === 0 ? "Latest order" : `Order ${index + 1}`} (${orderDate}): ${order.status || "Processing"}. Items: ${items}.`;
       });
       return res.json({ reply: orderLines.join("\n"), dishes: [] });
     }
 
-    if (!process.env.GEMINI_API_KEY)
+    if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({
         message: "Assistant is not configured. Set GEMINI_API_KEY on the server.",
       });
+    }
+
     const history = Array.isArray(req.body.history)
       ? req.body.history
-          .slice(-8)
+          .slice(-6)
           .filter(
             (entry) =>
               ["user", "model"].includes(entry.role) &&
-              typeof entry.text === "string",
+              typeof entry.text === "string" &&
+              entry.text.trim()
           )
           .map((entry) => ({
             role: entry.role,
-            parts: [{ text: entry.text.slice(0, 1000) }],
+            parts: [{ text: entry.text.trim().slice(0, 1000) }],
           }))
       : [];
-    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
     const contents = [...history, { role: "user", parts: [{ text: message }] }];
+    const generateConfig = {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      tools,
+      thinkingConfig: { thinkingLevel: "minimal" },
+    };
+
     requestStage = "call Gemini";
     let response = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL,
+      model: MODEL_NAME,
       contents,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        tools,
-      },
+      config: generateConfig,
     });
+
     const dishes = new Map();
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       const calls = response.functionCalls || [];
       if (!calls.length) break;
-      const functionResponses = await Promise.all(calls.map(async (call) => {
-        requestStage = `run ${call.name}`;
-        let result;
-        if (call.name === "searchMenu") {
-          result = await searchMenu(call.args || {});
-          result.dishes.forEach((dish) => dishes.set(String(dish._id), dish));
-        } else if (call.name === "checkOrderStatus") {
-          const orders = await Payment.find({ email: req.decoded.email })
-            .sort({ createdAt: -1 })
-            .limit(5)
-            .lean();
-          result = {
-            orders: orders.map((order) => ({
-              _id: order._id,
-              status: order.status || "Processing",
-              createdAt: order.createdAt,
-              itemName: order.itemName || [],
-              quantity: order.quantity,
-              price: order.price,
-            })),
+
+      const functionResponses = await Promise.all(
+        calls.map(async (call) => {
+          requestStage = `run ${call.name}`;
+          let result;
+          if (call.name === "searchMenu") {
+            result = await searchMenu(call.args || {});
+            result.dishes.forEach((dish) => dishes.set(String(dish._id), dish));
+          } else if (call.name === "checkOrderStatus") {
+            if (!req.decoded?.email) {
+              result = { error: "User email not found in token." };
+            } else {
+              const orders = await Payment.find({ email: req.decoded.email })
+                .select("status createdAt itemName quantity price")
+                .sort({ createdAt: -1 })
+                .limit(5)
+                .lean();
+              result = {
+                orders: orders.map((order) => ({
+                  _id: order._id,
+                  status: order.status || "Processing",
+                  createdAt: order.createdAt,
+                  itemName: order.itemName || [],
+                  quantity: order.quantity,
+                  price: order.price,
+                })),
+              };
+            }
+          } else {
+            result = { error: "Unknown tool" };
+          }
+          return {
+            name: call.name,
+            response: result,
+            id: call.id,
           };
-        } else result = { error: "Unknown tool" };
-        return {
-          name: call.name,
-          response: result,
-          id: call.id,
-        };
-      }));
+        })
+      );
+
+      // Append model tool-call turn and user tool-response turn once cleanly
       contents.push(
         response.candidates?.[0]?.content || {
           role: "model",
           parts: calls.map((call) => ({ functionCall: call })),
-        },
+        }
       );
-      response = await ai.models.generateContent({
-        model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-        contents: [
-          ...contents,
-          {
-            role: "user",
-            parts: functionResponses.map((functionResponse) => ({
-              functionResponse,
-            })),
-          },
-        ],
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          tools,
-          thinkingConfig: { thinkingLevel: "low" },
-        },
-      });
       contents.push({
         role: "user",
         parts: functionResponses.map((functionResponse) => ({
           functionResponse,
         })),
       });
+
+      requestStage = "call Gemini after tool";
+      response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents,
+        config: generateConfig,
+      });
     }
-    res.json({
+
+    return res.json({
       reply:
         response.text || "I could not complete that request. Please try again.",
       dishes: [...dishes.values()],
@@ -253,14 +290,27 @@ router.post("/chat", verifyToken, async (req, res) => {
   } catch (error) {
     console.error("Assistant chat error:", {
       stage: requestStage,
+      model: MODEL_NAME,
       message: error.message,
       status: error.status || error.statusCode,
       code: error.code,
     });
-    const message = requestStage === "load order status"
-      ? "I couldn’t load your orders right now. Please try again shortly."
-      : "The assistant service is temporarily unavailable. Please try again in a moment.";
-    res.status(requestStage === "load order status" ? 503 : 502).json({ message });
+
+    const statusCode =
+      error.status === 429 || error.statusCode === 429
+        ? 429
+        : requestStage === "load order status"
+          ? 503
+          : 502;
+
+    const message =
+      statusCode === 429
+        ? "Too many requests right now. Please wait a few seconds and try again."
+        : requestStage === "load order status"
+          ? "I couldn’t load your orders right now. Please try again shortly."
+          : "The assistant service is temporarily unavailable. Please try again in a moment.";
+
+    return res.status(statusCode).json({ message });
   }
 });
 
