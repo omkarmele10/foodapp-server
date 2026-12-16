@@ -136,14 +136,17 @@ router.post("/chat", verifyToken, async (req, res) => {
     let response = await ai.models.generateContent({
       model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
       contents,
-      config: { systemInstruction: SYSTEM_INSTRUCTION, tools },
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        tools,
+        thinkingConfig: { thinkingLevel: "low" },
+      },
     });
     const dishes = new Map();
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const calls = response.functionCalls || [];
       if (!calls.length) break;
-      const functionResponses = [];
-      for (const call of calls) {
+      const functionResponses = await Promise.all(calls.map(async (call) => {
         let result;
         if (call.name === "searchMenu") {
           result = await searchMenu(call.args || {});
@@ -164,12 +167,12 @@ router.post("/chat", verifyToken, async (req, res) => {
             })),
           };
         } else result = { error: "Unknown tool" };
-        functionResponses.push({
+        return {
           name: call.name,
           response: result,
           id: call.id,
-        });
-      }
+        };
+      }));
       contents.push(
         response.candidates?.[0]?.content || {
           role: "model",
@@ -187,7 +190,11 @@ router.post("/chat", verifyToken, async (req, res) => {
             })),
           },
         ],
-        config: { systemInstruction: SYSTEM_INSTRUCTION, tools },
+        config: {
+          systemInstruction: SYSTEM_INSTRUCTION,
+          tools,
+          thinkingConfig: { thinkingLevel: "low" },
+        },
       });
       contents.push({
         role: "user",
