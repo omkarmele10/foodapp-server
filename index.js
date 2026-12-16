@@ -5,6 +5,8 @@ const port = process.env.PORT || 3000;
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
+const Cart = require('./api/model/Carts');
+const verifyToken = require('./api/middlewares/verifyToken');
 
 
 app.use(cors());
@@ -42,26 +44,40 @@ app.get("/health", (req, res) => {
 // stripe payment routes
 const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
 
-app.post("/create-payment-intent", async (req, res) => {
-    const { price } = req.body;
-    console.log("Price received:", price);
-    const amount = Math.round(price * 100);
+app.post("/create-payment-intent", verifyToken, async (req, res) => {
+    try {
+        const { cartItems } = req.body;
+        if (!Array.isArray(cartItems) || cartItems.length === 0 || cartItems.some(id => !mongoose.isValidObjectId(id))) {
+            return res.status(400).json({ message: 'cartItems must contain cart IDs' });
+        }
+        const ids = [...new Set(cartItems.map(String))];
+        if (ids.length !== cartItems.length) {
+            return res.status(400).json({ message: 'cartItems must contain unique cart IDs' });
+        }
+        const email = req.decoded.email;
+        const carts = await Cart.find({ _id: { $in: ids }, email }).exec();
+        if (carts.length !== ids.length) {
+            return res.status(400).json({ message: 'Some cart items were not found for this account' });
+        }
+        const amount = Math.round(carts.reduce((sum, item) => sum + (item.price * item.quantity), 0) * 100);
+        if (!Number.isSafeInteger(amount) || amount <= 0) {
+            return res.status(400).json({ message: 'Cart total must be greater than zero' });
+        }
 
-    // Create a PaymentIntent with the order amount and currency
-    const paymentIntent = await stripe.paymentIntents.create({
-        amount: amount,
-        currency: "usd",
-        payment_method_types: ["card"],
-        payment_method_options: {
-            card: {
-                request_three_d_secure: "any",
+        const paymentIntent = await stripe.paymentIntents.create({
+            amount,
+            currency: "usd",
+            payment_method_types: ["card"],
+            payment_method_options: {
+                card: { request_three_d_secure: "any" },
             },
-        },
-    });
+            metadata: { email },
+        });
 
-    res.send({
-        clientSecret: paymentIntent.client_secret,
-    });
+        return res.status(200).json({ clientSecret: paymentIntent.client_secret, paymentIntentId: paymentIntent.id });
+    } catch (error) {
+        return res.status(500).json({ message: error.message });
+    }
 });
 
 app.listen(port, () => {
