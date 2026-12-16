@@ -202,7 +202,11 @@ router.post("/chat", verifyToken, async (req, res) => {
       dishes: [...dishes.values()],
     });
   } catch (error) {
-    console.error("Assistant chat error:", error.message);
+    console.error("Assistant chat error:", {
+      message: error.message,
+      status: error.status || error.statusCode,
+      code: error.code,
+    });
     res
       .status(502)
       .json({
