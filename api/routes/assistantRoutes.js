@@ -105,19 +105,46 @@ async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
 
 router.post("/chat", verifyToken, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY)
-      return res
-        .status(503)
-        .json({
-          message:
-            "Assistant is not configured. Set GEMINI_API_KEY on the server.",
-        });
     const message =
       typeof req.body.message === "string" ? req.body.message.trim() : "";
     if (!message || message.length > 1000)
       return res
         .status(400)
         .json({ message: "Enter a message under 1000 characters." });
+
+    // Order status is already structured data, so return it directly instead
+    // of waiting for a model to recognize the request and restate the result.
+    if (/\b(order|orders)\b/i.test(message) && /\b(status|track|tracking|where|delivery|delivered|arrived)\b/i.test(message)) {
+      const orders = await Payment.find({ email: req.decoded.email })
+        .select("status createdAt itemName quantity price")
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean();
+
+      if (!orders.length) {
+        return res.json({ reply: "I couldn’t find any orders on your account yet.", dishes: [] });
+      }
+
+      const orderLines = orders.map((order, index) => {
+        const orderDate = order.createdAt
+          ? new Date(order.createdAt).toLocaleString("en-IN", {
+              dateStyle: "medium",
+              timeStyle: "short",
+              timeZone: "Asia/Kolkata",
+            })
+          : "date unavailable";
+        const items = Array.isArray(order.itemName) && order.itemName.length
+          ? order.itemName.join(", ")
+          : "items unavailable";
+        return `${index === 0 ? "Latest order" : `Order ${index + 1}`} (${orderDate}): ${order.status || "Processing"}. Items: ${items}.`;
+      });
+      return res.json({ reply: orderLines.join("\n"), dishes: [] });
+    }
+
+    if (!process.env.GEMINI_API_KEY)
+      return res.status(503).json({
+        message: "Assistant is not configured. Set GEMINI_API_KEY on the server.",
+      });
     const history = Array.isArray(req.body.history)
       ? req.body.history
           .slice(-8)
@@ -214,11 +241,9 @@ router.post("/chat", verifyToken, async (req, res) => {
       status: error.status || error.statusCode,
       code: error.code,
     });
-    res
-      .status(502)
-      .json({
-        message: "The assistant is temporarily unavailable. Please try again.",
-      });
+    res.status(502).json({
+      message: "The assistant service is temporarily unavailable. Please try again in a moment.",
+    });
   }
 });
 
