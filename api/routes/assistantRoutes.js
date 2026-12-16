@@ -1,5 +1,6 @@
 const express = require("express");
 const { GoogleGenAI, Type } = require("@google/genai");
+const mongoose = require("mongoose");
 const Menu = require("../model/Menu");
 const Payment = require("../model/Payment");
 const verifyToken = require("../middlewares/verifyToken");
@@ -104,6 +105,7 @@ async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
 }
 
 router.post("/chat", verifyToken, async (req, res) => {
+  let requestStage = "validate request";
   try {
     const message =
       typeof req.body.message === "string" ? req.body.message.trim() : "";
@@ -115,6 +117,18 @@ router.post("/chat", verifyToken, async (req, res) => {
     // Order status is already structured data, so return it directly instead
     // of waiting for a model to recognize the request and restate the result.
     if (/\b(order|orders)\b/i.test(message) && /\b(status|track|tracking|where|delivery|delivered|arrived)\b/i.test(message)) {
+      requestStage = "load order status";
+      if (!req.decoded?.email) {
+        return res.status(401).json({ message: "Please sign in again to check your orders." });
+      }
+      if (mongoose.connection.readyState !== 1) {
+        console.error("Order status unavailable: MongoDB is not connected", {
+          readyState: mongoose.connection.readyState,
+        });
+        return res.status(503).json({
+          message: "Your orders are temporarily unreachable because the database is reconnecting. Please try again shortly.",
+        });
+      }
       const orders = await Payment.find({ email: req.decoded.email })
         .select("status createdAt itemName quantity price")
         .sort({ createdAt: -1 })
@@ -160,6 +174,7 @@ router.post("/chat", verifyToken, async (req, res) => {
       : [];
     const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
     const contents = [...history, { role: "user", parts: [{ text: message }] }];
+    requestStage = "call Gemini";
     let response = await ai.models.generateContent({
       model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
       contents,
@@ -174,6 +189,7 @@ router.post("/chat", verifyToken, async (req, res) => {
       const calls = response.functionCalls || [];
       if (!calls.length) break;
       const functionResponses = await Promise.all(calls.map(async (call) => {
+        requestStage = `run ${call.name}`;
         let result;
         if (call.name === "searchMenu") {
           result = await searchMenu(call.args || {});
@@ -237,13 +253,15 @@ router.post("/chat", verifyToken, async (req, res) => {
     });
   } catch (error) {
     console.error("Assistant chat error:", {
+      stage: requestStage,
       message: error.message,
       status: error.status || error.statusCode,
       code: error.code,
     });
-    res.status(502).json({
-      message: "The assistant service is temporarily unavailable. Please try again in a moment.",
-    });
+    const message = requestStage === "load order status"
+      ? "I couldn’t load your orders right now. Please try again shortly."
+      : "The assistant service is temporarily unavailable. Please try again in a moment.";
+    res.status(requestStage === "load order status" ? 503 : 502).json({ message });
   }
 });
 
