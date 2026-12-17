@@ -9,7 +9,7 @@ const router = express.Router();
 
 // Initialize once at startup to reuse connections
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const MODEL_NAME = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const MODEL_NAME = (process.env.GEMINI_MODEL).trim();
 
 const SYSTEM_INSTRUCTION = `You are the official food ordering and customer support assistant for this restaurant/food delivery website.
 
