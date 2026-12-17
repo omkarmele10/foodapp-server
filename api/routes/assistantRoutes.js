@@ -9,7 +9,7 @@ const router = express.Router();
 
 // Initialize once at startup to reuse connections
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const MODEL_NAME = (process.env.GEMINI_MODEL).trim();
+const GEMINI_MODEL_NAME = process.env.GEMINI_MODEL.trim();
 
 const SYSTEM_INSTRUCTION = `You are the official food ordering and customer support assistant for this restaurant/food delivery website.
 
@@ -33,7 +33,7 @@ If the user asks ANY unrelated or unnecessary question (e.g., general knowledge,
   - **Delivery:** Free delivery on orders above ₹299; ₹30 flat fee otherwise.
   - **Support:** Contact support@foodapp.com for urgent refund claims.`;
 
-const tools = [
+const assistantTools = [
   {
     functionDeclarations: [
       {
@@ -62,19 +62,19 @@ const tools = [
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const toDish = (item) => ({
-  _id: item._id,
-  name: item.name,
-  recipe: item.recipe || "",
-  category: item.category || "",
-  image: item.image || "",
-  price: item.price,
+const toDish = (menuItem) => ({
+  _id: menuItem._id,
+  name: menuItem.name,
+  recipe: menuItem.recipe || "",
+  category: menuItem.category || "",
+  image: menuItem.image || "",
+  price: menuItem.price,
 });
 
 async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
-  const filters = {};
+  const menuFilters = {};
   if (Number.isFinite(maxPrice) && maxPrice > 0) {
-    filters.price = { $lte: maxPrice };
+    menuFilters.price = { $lte: maxPrice };
   }
   const terms = String(query).trim().split(/\s+/).filter(Boolean).slice(0, 8);
   const keyword = terms.length
@@ -85,45 +85,47 @@ async function searchMenu({ query = "", fallbackCategory = "", maxPrice }) {
       }
     : {};
 
-  const exact = await Menu.find({ ...filters, ...keyword })
+  const matchingMenuItems = await Menu.find({ ...menuFilters, ...keyword })
     .select("_id name recipe category image price")
     .sort({ createdAt: -1 })
     .limit(6)
     .lean();
-  if (exact.length) return { exactMatchFound: true, dishes: exact.map(toDish) };
+  if (matchingMenuItems.length) {
+    return { exactMatchFound: true, dishes: matchingMenuItems.map(toDish) };
+  }
 
   if (fallbackCategory) {
     const categoryPattern = new RegExp(
       escapeRegex(String(fallbackCategory).trim()),
       "i"
     );
-    const categoryItems = await Menu.find({
-      ...filters,
+    const categoryMenuItems = await Menu.find({
+      ...menuFilters,
       category: categoryPattern,
     })
       .select("_id name recipe category image price")
       .sort({ createdAt: -1 })
       .limit(6)
       .lean();
-    if (categoryItems.length) {
-      return { exactMatchFound: false, dishes: categoryItems.map(toDish) };
+    if (categoryMenuItems.length) {
+      return { exactMatchFound: false, dishes: categoryMenuItems.map(toDish) };
     }
   }
 
-  const alternatives = await Menu.find(filters)
+  const alternativeMenuItems = await Menu.find(menuFilters)
     .select("_id name recipe category image price")
     .sort({ createdAt: -1 })
     .limit(6)
     .lean();
-  return { exactMatchFound: false, dishes: alternatives.map(toDish) };
+  return { exactMatchFound: false, dishes: alternativeMenuItems.map(toDish) };
 }
 
 router.post("/chat", verifyToken, async (req, res) => {
   let requestStage = "validate request";
   try {
-    const message =
+    const userMessage =
       typeof req.body.message === "string" ? req.body.message.trim() : "";
-    if (!message || message.length > 1000) {
+    if (!userMessage || userMessage.length > 1000) {
       return res
         .status(400)
         .json({ message: "Enter a message under 1000 characters." });
@@ -131,9 +133,9 @@ router.post("/chat", verifyToken, async (req, res) => {
 
     // Fast path for direct order status questions
     if (
-      /\b(order|orders)\b/i.test(message) &&
+      /\b(order|orders)\b/i.test(userMessage) &&
       /\b(status|track|tracking|where|delivery|delivered|arrived)\b/i.test(
-        message
+        userMessage
       )
     ) {
       requestStage = "load order status";
@@ -151,32 +153,32 @@ router.post("/chat", verifyToken, async (req, res) => {
             "Your orders are temporarily unreachable because the database is reconnecting. Please try again shortly.",
         });
       }
-      const orders = await Payment.find({ email: req.decoded.email })
+      const customerOrders = await Payment.find({ email: req.decoded.email })
         .select("status createdAt itemName quantity price")
         .sort({ createdAt: -1 })
         .limit(5)
         .lean();
 
-      if (!orders.length) {
+      if (!customerOrders.length) {
         return res.json({
           reply: "I couldn’t find any orders on your account yet.",
           dishes: [],
         });
       }
 
-      const orderLines = orders.map((order, index) => {
-        const orderDate = order.createdAt
-          ? new Date(order.createdAt).toLocaleString("en-IN", {
+      const orderLines = customerOrders.map((customerOrder, index) => {
+        const orderDate = customerOrder.createdAt
+          ? new Date(customerOrder.createdAt).toLocaleString("en-IN", {
               dateStyle: "medium",
               timeStyle: "short",
               timeZone: "Asia/Kolkata",
             })
           : "date unavailable";
         const items =
-          Array.isArray(order.itemName) && order.itemName.length
-            ? order.itemName.join(", ")
+          Array.isArray(customerOrder.itemName) && customerOrder.itemName.length
+            ? customerOrder.itemName.join(", ")
             : "items unavailable";
-        return `${index === 0 ? "Latest order" : `Order ${index + 1}`} (${orderDate}): ${order.status || "Processing"}. Items: ${items}.`;
+        return `${index === 0 ? "Latest order" : `Order ${index + 1}`} (${orderDate}): ${customerOrder.status || "Processing"}. Items: ${items}.`;
       });
       return res.json({ reply: orderLines.join("\n"), dishes: [] });
     }
@@ -187,7 +189,7 @@ router.post("/chat", verifyToken, async (req, res) => {
       });
     }
 
-    const history = Array.isArray(req.body.history)
+    const conversationHistory = Array.isArray(req.body.history)
       ? req.body.history
           .slice(-6)
           .filter(
@@ -202,72 +204,77 @@ router.post("/chat", verifyToken, async (req, res) => {
           }))
       : [];
 
-    const contents = [...history, { role: "user", parts: [{ text: message }] }];
-    const generateConfig = {
+    const conversationContents = [
+      ...conversationHistory,
+      { role: "user", parts: [{ text: userMessage }] },
+    ];
+    const generationConfig = {
       systemInstruction: SYSTEM_INSTRUCTION,
-      tools,
+      tools: assistantTools,
       thinkingConfig: { thinkingLevel: "minimal" },
     };
 
     requestStage = "call Gemini";
     let response = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents,
-      config: generateConfig,
+      model: GEMINI_MODEL_NAME,
+      contents: conversationContents,
+      config: generationConfig,
     });
 
-    const dishes = new Map();
+    const foundDishes = new Map();
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const calls = response.functionCalls || [];
-      if (!calls.length) break;
+      const functionCalls = response.functionCalls || [];
+      if (!functionCalls.length) break;
 
       const functionResponses = await Promise.all(
-        calls.map(async (call) => {
-          requestStage = `run ${call.name}`;
-          let result;
-          if (call.name === "searchMenu") {
-            result = await searchMenu(call.args || {});
-            result.dishes.forEach((dish) => dishes.set(String(dish._id), dish));
-          } else if (call.name === "checkOrderStatus") {
+        functionCalls.map(async (functionCall) => {
+          requestStage = `run ${functionCall.name}`;
+          let functionResult;
+          if (functionCall.name === "searchMenu") {
+            functionResult = await searchMenu(functionCall.args || {});
+            functionResult.dishes.forEach((dish) =>
+              foundDishes.set(String(dish._id), dish)
+            );
+          } else if (functionCall.name === "checkOrderStatus") {
             if (!req.decoded?.email) {
-              result = { error: "User email not found in token." };
+              functionResult = { error: "User email not found in token." };
             } else {
-              const orders = await Payment.find({ email: req.decoded.email })
+              const customerOrders = await Payment.find({ email: req.decoded.email })
                 .select("status createdAt itemName quantity price")
                 .sort({ createdAt: -1 })
                 .limit(5)
                 .lean();
-              result = {
-                orders: orders.map((order) => ({
-                  _id: order._id,
-                  status: order.status || "Processing",
-                  createdAt: order.createdAt,
-                  itemName: order.itemName || [],
-                  quantity: order.quantity,
-                  price: order.price,
+              functionResult = {
+                orders: customerOrders.map((customerOrder) => ({
+                  _id: customerOrder._id,
+                  status: customerOrder.status || "Processing",
+                  createdAt: customerOrder.createdAt,
+                  itemName: customerOrder.itemName || [],
+                  quantity: customerOrder.quantity,
+                  price: customerOrder.price,
                 })),
               };
             }
           } else {
-            result = { error: "Unknown tool" };
+            functionResult = { error: "Unknown tool" };
           }
           return {
-            name: call.name,
-            response: result,
-            id: call.id,
+            name: functionCall.name,
+            response: functionResult,
+            id: functionCall.id,
           };
         })
       );
 
       // Append model tool-call turn and user tool-response turn once cleanly
-      contents.push(
+      conversationContents.push(
         response.candidates?.[0]?.content || {
           role: "model",
-          parts: calls.map((call) => ({ functionCall: call })),
+          parts: functionCalls.map((functionCall) => ({ functionCall })),
         }
       );
-      contents.push({
+      conversationContents.push({
         role: "user",
         parts: functionResponses.map((functionResponse) => ({
           functionResponse,
@@ -276,21 +283,21 @@ router.post("/chat", verifyToken, async (req, res) => {
 
       requestStage = "call Gemini after tool";
       response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents,
-        config: generateConfig,
+      model: GEMINI_MODEL_NAME,
+      contents: conversationContents,
+      config: generationConfig,
       });
     }
 
     return res.json({
       reply:
         response.text || "I could not complete that request. Please try again.",
-      dishes: [...dishes.values()],
+      dishes: [...foundDishes.values()],
     });
   } catch (error) {
     console.error("Assistant chat error:", {
       stage: requestStage,
-      model: MODEL_NAME,
+      model: GEMINI_MODEL_NAME,
       message: error.message,
       status: error.status || error.statusCode,
       code: error.code,
@@ -303,14 +310,14 @@ router.post("/chat", verifyToken, async (req, res) => {
           ? 503
           : 502;
 
-    const message =
+    const errorMessage =
       statusCode === 429
         ? "Too many requests right now. Please wait a few seconds and try again."
         : requestStage === "load order status"
           ? "I couldn’t load your orders right now. Please try again shortly."
           : "The assistant service is temporarily unavailable. Please try again in a moment.";
 
-    return res.status(statusCode).json({ message });
+    return res.status(statusCode).json({ message: errorMessage });
   }
 });
 
